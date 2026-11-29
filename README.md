@@ -168,6 +168,27 @@ To watch a build you already know the number of, add `-build B`.
 
 If you want to see the raw log in Jenkins instead: open the build and click **Console Output**.
 
+### 4.6.1 Many builds at once, with a worker pool (`-all`)
+
+`-all` watches **every running build** of the job at the same time (terminal only, not with `-serve`). A pool of workers limits how many log requests Jenkins gets at the same moment.
+
+```powershell
+go run ./cmd/live-status -all -workers 4 -until-idle
+```
+
+| Flag | Meaning |
+|---|---|
+| `-all` | Watch all running builds. New builds are found while it runs. |
+| `-workers N` | The most log requests in flight at the same moment (default 4). |
+| `-until-idle` | Stop when all builds seen so far are finished. Without it, it runs until Ctrl+C. |
+| `-interval` | Seconds between reads of one build (default 2s). |
+
+How it works: one request per interval lists the running builds (that is one request, however many builds there are). A scheduler gives "read this build once" tasks to the workers. If there are more builds than workers, each build is read a little later, so its status is a little older. That is the price of the limit.
+
+At the end it prints a summary with the number of requests, the response times, the most log reads at the same moment, and requests per second. Use these numbers to see what load Jenkins can take.
+
+**Status:** tested with a fake Jenkins (`cmd/live-status/pool_test.go`), which checks that the number of requests in flight never goes above `-workers`. It has **not** been run against a real Jenkins under load. The builds list uses `tree=builds[number,building]{0,50}`. The `{0,N}` range syntax is in the Jenkins docs, but we have not tried this exact request on our Jenkins. Builds that start and finish between two looks at the list are missed.
+
 ### 4.7 Demo 5: Failure cases
 
 **Stop a running build.** This one command starts a build, waits until the tests are running, stops it, and prints the final result. The expected result is `ABORTED`.
@@ -236,6 +257,44 @@ curl.exe -i -G -X POST -u $auth --data-urlencode "INPUT_JSON@$env:TEMP\input.jso
 | Live page shows the old build | Wait 5 to 8 seconds. Jenkins waits 5 seconds before it starts a build. |
 | Build fails at `go install gotestsum` | The gotestsum version needs a newer Go than the container has. Keep the pin in the `Jenkinsfile`. |
 
+### 4.10 Experiment: live results in ReportPortal (`rp-report`)
+
+`cmd/rp-report` reads `go test -json` and sends every test to ReportPortal while the tests run. It does not use the Jenkins console log. It replaces `goRP report test2json`, which has two gaps: skipped tests stay "running" forever, and the launch always ends as PASSED. `rp-report` reports skipped tests as SKIPPED and ends the launch as FAILED when a test failed.
+
+It is a separate Go module (`cmd/rp-report/go.mod`), because the goRP library needs Go 1.25 and the Jenkins container has Go 1.23.
+
+The full guide, with a summary for managers and the steps to run it from a real Jenkins build, is in [README-REPORTPORTAL.md](README-REPORTPORTAL.md).
+
+Set the settings in the window where you run it. The API key comes from your ReportPortal profile page, under API Keys.
+
+```powershell
+$env:GORP_API_KEY = "<your API key>"
+```
+
+```powershell
+$env:GORP_PROJECT = "<your project name>"
+```
+
+Build it once:
+
+```powershell
+cd cmd\rp-report
+```
+
+```powershell
+go build -o rp-report.exe .
+```
+
+Run the tests through it. The test output is still printed, so the console stays readable:
+
+```powershell
+go test -json -count=1 . | .\cmd\rp-report\rp-report.exe -host http://localhost:8090 -launch "my run"
+```
+
+Exit code: 0 = all passed, 1 = a test or package failed, 2 = missing settings. A problem while talking to ReportPortal is only a warning and never stops the tests.
+
+**Status:** the logic has unit tests with a fake ReportPortal client (`cmd/rp-report/reporter_test.go`). It has **not** been run against a real ReportPortal server yet, and not from Jenkins. On Windows PowerShell 5.1, the pipe to a program can hold lines back, so the page may update late. Use Git Bash or the Jenkins `sh` step to see the live effect.
+
 ## 5. Limits and notes for the Testing Server
 
 - **Track each request.** Store the queue ticket and the build number for every request. The queue ticket is the only safe link between a request and its build.
@@ -260,5 +319,6 @@ curl.exe -i -G -X POST -u $auth --data-urlencode "INPUT_JSON@$env:TEMP\input.jso
 | `aip_input_test.go` | Experiments: extra input fields, JSON input, simulated hang |
 | `consent.go`, `consent_test.go` | A small sample function with a unit test |
 | `cmd/todo-server` | The sample target server, port 8081 |
-| `cmd/live-status` | The live-status tool: terminal mode and `-serve` web page |
+| `cmd/live-status` | The live-status tool: terminal mode, `-serve` web page, and `-all` (many builds with a worker pool) |
+| `cmd/rp-report` | Experiment: sends `go test -json` to ReportPortal live. Own Go module (needs Go 1.25) |
 | `docs/architecture.png` | The architecture diagram |

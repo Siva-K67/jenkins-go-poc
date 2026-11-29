@@ -6,6 +6,9 @@
 // so the token is never typed on the command line or saved in the repo:
 //
 //	JENKINS_USER, JENKINS_TOKEN, and optionally JENKINS_URL.
+//
+// With -all it watches every running build of the job at once, using a pool of
+// workers (-workers) that limits how many requests Jenkins gets at the same moment.
 package main
 
 import (
@@ -35,6 +38,12 @@ type fatalError struct{ msg string }
 
 func (e fatalError) Error() string { return e.msg }
 
+// loginError is a fatalError that means the login is wrong. When many builds are watched,
+// a missing build only drops that build, but a wrong login must stop everything.
+type loginError struct{ fatalError }
+
+func (e loginError) Unwrap() error { return e.fatalError }
+
 func main() {
 	var cfg config
 	flag.StringVar(&cfg.BaseURL, "url", envOr("JENKINS_URL", "http://localhost:8080"), "Jenkins base URL")
@@ -43,6 +52,9 @@ func main() {
 	flag.DurationVar(&cfg.Interval, "interval", 2*time.Second, "how often to read the log")
 	serveMode := flag.Bool("serve", false, "show a live web page instead of printing in the terminal")
 	addr := flag.String("addr", "127.0.0.1:9000", "address of the web page (used with -serve)")
+	all := flag.Bool("all", false, "watch every running build of the job at the same time (terminal only)")
+	workers := flag.Int("workers", 4, "with -all: the most log requests sent to Jenkins at the same moment")
+	untilIdle := flag.Bool("until-idle", false, "with -all: stop when every build seen so far has finished")
 	flag.Parse()
 	cfg.User = os.Getenv("JENKINS_USER")
 	cfg.Token = os.Getenv("JENKINS_TOKEN")
@@ -53,6 +65,13 @@ func main() {
 	}
 
 	client := &http.Client{Timeout: 15 * time.Second}
+	if *all {
+		if *serveMode || cfg.Build != 0 || *workers < 1 {
+			fmt.Fprintln(os.Stderr, "-all cannot be used with -serve or -build, and -workers must be at least 1")
+			os.Exit(2)
+		}
+		os.Exit(runAll(client, cfg, *workers, *untilIdle))
+	}
 	if *serveMode {
 		if err := serve(client, cfg, *addr, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
@@ -93,7 +112,7 @@ func get(client *http.Client, cfg config, path string) (*http.Response, error) {
 		return resp, nil
 	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
 		resp.Body.Close()
-		return nil, fatalError{fmt.Sprintf("Jenkins rejected the login (HTTP %d): check JENKINS_USER and JENKINS_TOKEN", resp.StatusCode)}
+		return nil, loginError{fatalError{fmt.Sprintf("Jenkins rejected the login (HTTP %d): check JENKINS_USER and JENKINS_TOKEN", resp.StatusCode)}}
 	case resp.StatusCode == http.StatusNotFound:
 		resp.Body.Close()
 		return nil, fatalError{fmt.Sprintf("not found (HTTP 404): %s", path)}
@@ -160,28 +179,46 @@ func watch(client *http.Client, cfg config, out io.Writer) (int, error) {
 	return tr.Summary(out), nil
 }
 
+// logPiece is one answer from Jenkins to "give me the log from this position".
+type logPiece struct {
+	text string
+	next int  // where to continue
+	more bool // the build is still running, so more log will come
+}
+
+// readLog asks Jenkins once for the part of a build's log that starts at offset.
+func readLog(client *http.Client, cfg config, build, offset int) (logPiece, error) {
+	path := fmt.Sprintf("/job/%s/%d/logText/progressiveText?start=%d", cfg.Job, build, offset)
+	resp, err := getRetry(client, cfg, path)
+	if err != nil {
+		return logPiece{}, err
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return logPiece{}, err
+	}
+
+	// Jenkins tells us where to continue, and whether more log is still coming.
+	p := logPiece{text: string(body), next: offset, more: resp.Header.Get("X-More-Data") == "true"}
+	if next, err := strconv.Atoi(resp.Header.Get("X-Text-Size")); err == nil {
+		p.next = next
+	}
+	return p, nil
+}
+
 // follow reads a build's console log piece by piece and passes each piece to handle.
 // It returns when Jenkins says the log is complete (the build is over).
 func follow(client *http.Client, cfg config, build int, handle func(chunk string)) error {
 	offset := 0
 	for {
-		path := fmt.Sprintf("/job/%s/%d/logText/progressiveText?start=%d", cfg.Job, build, offset)
-		resp, err := getRetry(client, cfg, path)
+		p, err := readLog(client, cfg, build, offset)
 		if err != nil {
 			return err
 		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return err
-		}
-		handle(string(body))
-
-		// Jenkins tells us where to continue, and whether more log is still coming.
-		if next, err := strconv.Atoi(resp.Header.Get("X-Text-Size")); err == nil {
-			offset = next
-		}
-		if resp.Header.Get("X-More-Data") != "true" {
+		handle(p.text)
+		offset = p.next
+		if !p.more {
 			return nil
 		}
 		time.Sleep(cfg.Interval)
