@@ -59,13 +59,19 @@ pipeline {
         }
         stage('Test') {
             steps {
+                // CHANGED (ReportPortal): the workspace keeps its files between builds. Remove the old
+                // reports first, so a build that fails early can never publish the results of an older build.
+                sh 'rm -f results.json results.xml rp-report'
                 sh 'go version'
                 // ADDED: install gotestsum into the workspace. It is used after the run, to make results.xml.
                 // Kept at v1.12.3 (tested with Go 1.25 too).
                 sh 'go install gotest.tools/gotestsum@v1.12.3'
                 // CHANGED (ReportPortal): build the reporter. It is a separate Go module (cmd/rp-report),
                 // so `go test ./...` does not include it.
-                sh '(cd cmd/rp-report && go build -o "$WORKSPACE/rp-report" .)'
+                // -buildvcs=false: go build asks git for the commit, and git refuses with "dubious ownership"
+                // because the workspace belongs to another user than the Go container (exit status 128).
+                // The reporter does not need the git stamp.
+                sh '(cd cmd/rp-report && go build -buildvcs=false -o "$WORKSPACE/rp-report" .)'
                 // CHANGED (ReportPortal): run the tests as JSON events and send each test to ReportPortal
                 // while the tests are still running.
                 // - tee results.json keeps a copy of the events for the archive step.

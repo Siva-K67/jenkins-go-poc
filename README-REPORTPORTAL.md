@@ -178,9 +178,10 @@ AIP_SIMULATE_HANG = "${params.SIMULATE_HANG}"
 ```groovy
 stage('Test') {
     steps {
+        sh 'rm -f results.json results.xml rp-report'
         sh 'go version'
         sh 'go install gotest.tools/gotestsum@v1.12.3'
-        sh '(cd cmd/rp-report && go build -o "$WORKSPACE/rp-report" .)'
+        sh '(cd cmd/rp-report && go build -buildvcs=false -o "$WORKSPACE/rp-report" .)'
         withCredentials([string(credentialsId: 'reportportal-api-key', variable: 'GORP_API_KEY')]) {
             sh '''#!/bin/bash
 set -eo pipefail
@@ -193,6 +194,8 @@ go test -json -count=1 ./... | tee results.json | "$WORKSPACE/rp-report" -host "
 
 Why each part:
 
+- `rm -f results.json results.xml rp-report` runs first. The Jenkins workspace keeps its files between builds, so without it a build that fails early would publish the old results of an earlier build.
+- `go build -buildvcs=false`: without it, the build failed in Jenkins with `error obtaining VCS status: exit status 128`. Go asks git for the commit, and git refuses (`dubious ownership`) because the workspace belongs to another user than the Go container. The reporter does not need the git stamp.
 - `tee results.json` keeps a copy of the events for the archive step.
 - `set -eo pipefail` makes the build fail if `go test` fails. The `#!/bin/bash` line selects the shell, but it does not keep Jenkins's normal `-e`, so we turn it on ourselves.
 - The key comes from the Jenkins credential, never from the file.
@@ -264,6 +267,8 @@ Then close the To-Do server window with Ctrl+C.
 | Health check is not `200` | Wait 2 minutes, or run the `start` command in Part 1 |
 | `rp-report: missing settings` | The credential ID is not exactly `reportportal-api-key`, or `RP_HOST` or `RP_PROJECT` is missing in the Jenkinsfile |
 | `rp-report: warning: start launch: status code error: 401` (also `403`) | The API key is wrong or was deleted. Make a new key and update the Jenkins credential. The build still passes, but nothing reaches ReportPortal |
+| `error obtaining VCS status: exit status 128` when building the reporter | Add `-buildvcs=false` to the `go build` line (already done in the Jenkinsfile). Cause: git refuses the workspace folder (`dubious ownership`) |
+| The console shows `DONE 21 tests` right after a failed build | Old `results.json` from an earlier build. The `rm -f` step at the start of the Test stage removes it |
 | Jenkins says the step `withCredentials` is unknown | Install the **Credentials Binding** plugin (Manage Jenkins, then Plugins) |
 | An error about the project, or `start launch` | The project name is wrong. Use `superadmin_personal` |
 | All tests fail with `connection refused` | The To-Do server (Part 1, step 4) is not running |
