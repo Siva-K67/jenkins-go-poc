@@ -1,11 +1,14 @@
 pipeline {
     agent {
-        docker { image 'golang:1.23' }
+        // CHANGED (ReportPortal): was golang:1.23. The reporter in cmd/rp-report needs Go 1.25,
+        // and the golang image does not download a newer Go by itself (GOTOOLCHAIN=local).
+        docker { image 'golang:1.25' }
     }
 
-    // ADDED: stop a stuck build. Jenkins aborts it after 2 minutes (a normal run takes about 20 seconds).
+    // ADDED: stop a stuck build. Jenkins aborts it after 5 minutes (a normal run takes about 20 seconds,
+    // and the first build also downloads and builds the ReportPortal reporter). Was 2 minutes.
     options {
-        timeout(time: 2, unit: 'MINUTES')
+        timeout(time: 5, unit: 'MINUTES')
     }
 
     // ADDED: an input that the caller can send when starting the job
@@ -36,6 +39,10 @@ pipeline {
         AIP_CLIENT_SECRET = "${params.CLIENT_SECRET}"
         AIP_INPUT_JSON    = "${params.INPUT_JSON}"
         AIP_SIMULATE_HANG = "${params.SIMULATE_HANG}"
+        // ADDED (ReportPortal): where to send the live test results, and into which project.
+        // host.docker.internal means your own computer, as seen from inside the Go container.
+        RP_HOST    = 'http://host.docker.internal:8090'
+        RP_PROJECT = 'superadmin_personal'
     }
 
     stages {
@@ -53,16 +60,27 @@ pipeline {
         stage('Test') {
             steps {
                 sh 'go version'
-                // ADDED: install gotestsum into the workspace.
-                // Pinned to v1.12.3 because newer versions need Go 1.24+ and this image is Go 1.23.
+                // ADDED: install gotestsum into the workspace. It is used after the run, to make results.xml.
+                // Kept at v1.12.3 (tested with Go 1.25 too).
                 sh 'go install gotest.tools/gotestsum@v1.12.3'
-                // ADDED: run tests with gotestsum, write a JSON file and a JUnit XML file
-                // -count=1 turns off Go's test cache, so tests really run (and hit the server) every build
-                // --format standard-verbose prints the "=== RUN" and "--- PASS" lines live in the console,
-                // so the console log can be read while the build runs (PoC Task 6).
-                // Do NOT add -v here: gotestsum already runs go test -json, and an extra -v makes Go
-                // hold back subtest results until the parent test ends (they would not be live).
-                sh '$GOPATH/bin/gotestsum --format standard-verbose --jsonfile results.json --junitfile results.xml -- ./... -count=1'
+                // CHANGED (ReportPortal): build the reporter. It is a separate Go module (cmd/rp-report),
+                // so `go test ./...` does not include it.
+                sh '(cd cmd/rp-report && go build -o "$WORKSPACE/rp-report" .)'
+                // CHANGED (ReportPortal): run the tests as JSON events and send each test to ReportPortal
+                // while the tests are still running.
+                // - tee results.json keeps a copy of the events for the archive step.
+                // - The shebang below picks bash, but it does not keep Jenkins' normal -e, so we turn on
+                //   -e and pipefail ourselves. Then the build fails if go test fails.
+                // - -count=1 turns off Go's test cache, so tests really run (and hit the server) every build.
+                // - Do NOT add -v: go test -json already prints the "=== RUN" and "--- PASS" lines in the
+                //   console (rp-report prints them), and an extra -v makes Go hold back subtest results.
+                // - The API key comes from the Jenkins credential "reportportal-api-key" (secret text).
+                withCredentials([string(credentialsId: 'reportportal-api-key', variable: 'GORP_API_KEY')]) {
+                    sh '''#!/bin/bash
+set -eo pipefail
+go test -json -count=1 ./... | tee results.json | "$WORKSPACE/rp-report" -host "$RP_HOST" -project "$RP_PROJECT" -launch "go-test-poc #$BUILD_NUMBER" -attr "build:$BUILD_NUMBER"
+'''
+                }
             }
         }
     }
@@ -70,6 +88,9 @@ pipeline {
     post {
         // ADDED: always publish reports, even when tests fail
         always {
+            // CHANGED (ReportPortal): results.xml used to come from gotestsum during the run.
+            // Now it is made from the saved results.json. `|| true` so a missing file does not hide the real error.
+            sh '$GOPATH/bin/gotestsum --raw-command --junitfile results.xml -- cat results.json || true'
             junit allowEmptyResults: true, testResults: 'results.xml'
             archiveArtifacts artifacts: 'results.json,results.xml', allowEmptyArchive: true
         }

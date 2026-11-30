@@ -73,6 +73,7 @@ The normal test text is still printed in the Jenkins console, so the console sta
 - `rp-report` with missing settings stops with exit code 2 and a clear message.
 - 23 unit tests for `rp-report` pass.
 - Live display: seen on a slowly replayed run in Git Bash.
+- The new Jenkinsfile steps were run by hand in a `golang:1.25` container with Jenkins-like settings (`WORKSPACE`, `BUILD_NUMBER`, the same bash script) and a **fake** API key: 29 tests ran, 3 were skipped, `results.json` was written, and `results.xml` was made from it. With the fake key, the console shows `rp-report: warning: start launch: status code error: 401` and the build still passes. A missing key stops the step with exit code 2.
 
 **Not tested** (no Jenkins login was available to the author):
 
@@ -141,7 +142,7 @@ Why: the key stays out of Git, and Jenkins hides it in the log.
 
 ### Part 4. Change the Jenkinsfile
 
-These changes are **not applied yet**. Make them in `Jenkinsfile`.
+These changes are **already made** in the `Jenkinsfile` of this repo. They are listed here so you can see what changed and why. If you set up a different Jenkinsfile, make the same five changes there.
 
 **Change 1: use Go 1.25.** The reporter needs it.
 
@@ -206,7 +207,7 @@ Why: `results.xml` used to be made by the old test step. Now it is made from the
 
 ### Part 5. Push to Git (PowerShell)
 
-Jenkins reads the `Jenkinsfile` from this repo's Git, branch `main` (see section 4.2 of [README.md](README.md)). It must see the Jenkinsfile change **and** the new `cmd/rp-report` folder, because the build compiles it.
+Jenkins reads the `Jenkinsfile` from this repo's Git, branch `main` (see section 4.2 of [README.md](README.md)). It must see the Jenkinsfile change **and** the `cmd/rp-report` folder, because the build compiles it. Both are already pushed to `main`. Run the commands below only if you change something yourself.
 
 ```powershell
 cd C:\Users\Smart\Work\jenkins-go-poc
@@ -262,7 +263,8 @@ Then close the To-Do server window with Ctrl+C.
 | Docker is not running | Start Docker Desktop first |
 | Health check is not `200` | Wait 2 minutes, or run the `start` command in Part 1 |
 | `rp-report: missing settings` | The credential ID is not exactly `reportportal-api-key`, or `RP_HOST` or `RP_PROJECT` is missing in the Jenkinsfile |
-| `rp-report: warning: ... 401` or `403` | The API key is wrong or was deleted. Make a new key and update the Jenkins credential |
+| `rp-report: warning: start launch: status code error: 401` (also `403`) | The API key is wrong or was deleted. Make a new key and update the Jenkins credential. The build still passes, but nothing reaches ReportPortal |
+| Jenkins says the step `withCredentials` is unknown | Install the **Credentials Binding** plugin (Manage Jenkins, then Plugins) |
 | An error about the project, or `start launch` | The project name is wrong. Use `superadmin_personal` |
 | All tests fail with `connection refused` | The To-Do server (Part 1, step 4) is not running |
 | The build is aborted after the timeout | Check that `AIP_SIMULATE_HANG` is `"${params.SIMULATE_HANG}"` |
